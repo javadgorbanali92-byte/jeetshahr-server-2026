@@ -1,42 +1,55 @@
-
 const http = require('http');
 const { Server } = require('socket.io');
 
 const PORT = process.env.PORT || 3001;
 const MAX_PLAYERS = 10;
-const ioServer = http.createServer((req, res) => {
-  res.writeHead(200);
-  res.end('Jeet Shahr Online Server');
-});
-
-const io = new Server(ioServer, {
-  cors: { origin: '*' }
-});
-
 const rooms = ['1', '2', '3'];
 const players = new Map();
+
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({
+    online: true,
+    service: 'Jeet Shahr',
+    rooms: rooms.length
+  }));
+});
+
+const io = new Server(server, {
+  cors: { origin: '*' }
+});
 
 function roomList(room) {
   return [...players.values()]
     .filter(p => p.room === room)
-    .map(p => ({
-      id: p.id,
-      socketId: p.id,
-      name: p.name,
-      x: p.x,
-      y: p.y,
-      z: p.z,
-      rot: p.rot,
-      moving: p.moving,
-      jumping: p.jumping
-    }));
+    .map(p => ({ ...p }));
+}
+
+function counts() {
+  return rooms.map(room => ({
+    server: Number(room),
+    count: roomList(room).length,
+    maxPlayers: MAX_PLAYERS
+  }));
+}
+
+function sendCounts(target = io) {
+  target.emit('server-counts', counts());
 }
 
 function updateRoom(room) {
   const list = roomList(room);
-  io.to(room).emit('room-state', list);
-  io.to(room).emit('online-players', list);
-  io.to(room).emit('players-list', list);
+  const state = {
+    server: Number(room),
+    players: list,
+    count: list.length,
+    maxPlayers: MAX_PLAYERS
+  };
+
+  io.to(room).emit('room-state', state);
+  io.to(room).emit('online-players', state);
+  io.to(room).emit('players-list', state);
+  sendCounts();
 }
 
 function leave(socket) {
@@ -44,29 +57,64 @@ function leave(socket) {
   if (!p) return;
 
   players.delete(socket.id);
+
   socket.to(p.room).emit('player-left', {
     id: socket.id,
     socketId: socket.id
   });
+
   socket.leave(p.room);
   updateRoom(p.room);
 }
 
 io.on('connection', socket => {
+  sendCounts(socket);
+
+  socket.on('get-server-counts', () => {
+    sendCounts(socket);
+  });
+
+  socket.on('get-room-state', data => {
+    const room = String(data?.server || '1');
+    if (!rooms.includes(room)) return;
+
+    const list = roomList(room);
+    socket.emit('room-state', {
+      server: Number(room),
+      players: list,
+      count: list.length,
+      maxPlayers: MAX_PLAYERS
+    });
+  });
 
   socket.on('join-server', data => {
     const room = String(data?.server || '1');
     if (!rooms.includes(room)) return;
 
-    leave(socket);
-
-    if (roomList(room).length >= MAX_PLAYERS) {
-      socket.emit('join-error', { message: 'Server full' });
+    if (players.get(socket.id)?.room === room) {
+      socket.emit('welcome', {
+        id: socket.id,
+        socketId: socket.id,
+        server: room,
+        room,
+        players: roomList(room).filter(p => p.id !== socket.id),
+        maxPlayers: MAX_PLAYERS
+      });
       return;
     }
 
+    const currentCount = roomList(room).length;
+    if (currentCount >= MAX_PLAYERS) {
+      socket.emit('room-full');
+      socket.emit('error-message', 'این سرور پر است');
+      return;
+    }
+
+    leave(socket);
+
     const player = {
       id: socket.id,
+      socketId: socket.id,
       room,
       name: String(data?.name || 'Player').slice(0, 24),
       x: 0,
@@ -85,8 +133,8 @@ io.on('connection', socket => {
       socketId: socket.id,
       server: room,
       room,
-      maxPlayers: MAX_PLAYERS,
-      players: roomList(room).filter(p => p.id !== socket.id)
+      players: roomList(room).filter(p => p.id !== socket.id),
+      maxPlayers: MAX_PLAYERS
     });
 
     socket.to(room).emit('player-joined', player);
@@ -106,8 +154,7 @@ io.on('connection', socket => {
     p.moving = !!data.moving;
     p.jumping = !!data.jumping;
 
-    const update = { ...p, id: socket.id, socketId: socket.id };
-
+    const update = { ...p };
     socket.to(p.room).emit('player-moved', update);
     socket.to(p.room).emit('player-update', update);
     socket.to(p.room).emit('player-state', update);
@@ -132,6 +179,6 @@ io.on('connection', socket => {
   socket.on('disconnect', () => leave(socket));
 });
 
-ioServer.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, '0.0.0.0', () => {
   console.log('Jeet Shahr server running on ' + PORT);
 });
