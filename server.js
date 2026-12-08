@@ -103,7 +103,13 @@ function publicGameRoom(room) {
 
 function updateGameRoom(room) {
   if (!room) return;
-  io.to(room.code).emit('room-state', publicGameRoom(room));
+  const state = publicGameRoom(room);
+  // Broadcast to the Socket.IO room and directly to each member. The direct
+  // delivery also refreshes the host if a room broadcast was missed.
+  io.to(room.code).emit('room-state', state);
+  for (const player of room.players) {
+    io.to(player.id).emit('room-state', state);
+  }
 }
 function publicGameState(room) {
   return {code:room.code,score:room.score,lives:room.lives,round:room.round,
@@ -302,7 +308,7 @@ io.on('connection', socket => {
   socket.on('get-game-room-state', data => {
     const code = String(data?.code || '');
     const room = gameRooms.get(code);
-    if (room && socket.data.gameRoom === code) {
+    if (room && socket.data.gameRoom === code && room.players.some(p => p.id === socket.id)) {
       socket.emit('room-state', publicGameRoom(room));
     }
   });
