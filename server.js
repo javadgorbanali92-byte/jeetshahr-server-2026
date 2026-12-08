@@ -129,6 +129,21 @@ function leaveGameRoom(socket) {
   updateGameRoom(room);
 }
 
+
+function startNextRound(room) {
+  if (!room || room.players.length !== GAME_ROOM_SIZE) return;
+  room.round = (room.round || 0) + 1;
+  const shuffled = [...room.players].sort(() => Math.random() - 0.5);
+  room.roles = { [shuffled[0].id]: 'bug', [shuffled[1].id]: 'hunter' };
+  room.actionAt = Date.now();
+  io.to(room.code).emit('round-state', {
+    code: room.code,
+    round: room.round,
+    roles: room.roles,
+    scores: room.scores
+  });
+}
+
 io.on('connection', socket => {
   socket.data.gameRoom = null;
   sendCounts(socket);
@@ -228,18 +243,22 @@ io.on('connection', socket => {
   });
 
   // Sosk Kosh: create a private six-digit room.
-  socket.on('create-room', callback => {
+  socket.on('create-room', (data, callback) => {
     leaveGameRoom(socket);
     const code = makeGameCode();
     const room = {
       code,
       players: [{
         id: socket.id,
-        name: String(socket.data.playerName || 'بازیکن ۱').slice(0, 18),
+        name: String(data?.name || 'بازیکن ۱').slice(0, 18),
         ready: false
       }],
+      hostId: socket.id,
       started: false,
-      score: 0
+      round: 0,
+      scores: {},
+      roles: {},
+      actionAt: 0
     };
     gameRooms.set(code, room);
     socket.data.gameRoom = code;
@@ -288,46 +307,70 @@ io.on('connection', socket => {
   });
 
   // Sosk Kosh: both players must be in the room and ready.
-  socket.on('set-ready', data => {
+  socket.on('set-ready', (data, ack) => {
+    const reply = (payload) => { if (typeof ack === 'function') ack(payload); };
     const code = String(data?.code || '');
     const room = gameRooms.get(code);
-    if (!room || socket.data.gameRoom !== code || room.started) return;
-
+    if (!room || socket.data.gameRoom !== code) {
+      reply({ ok: false, error: 'اتاق پیدا نشد؛ دوباره وارد اتاق شو.' });
+      return;
+    }
+    if (room.started) {
+      reply({ ok: false, started: true, error: 'بازی قبلاً شروع شده است.' });
+      return;
+    }
     const player = room.players.find(p => p.id === socket.id);
-    if (!player) return;
+    if (!player) {
+      reply({ ok: false, error: 'بازیکن در این اتاق ثبت نشده؛ دوباره وارد شو.' });
+      return;
+    }
 
+    // Confirm readiness only after the server has updated the authoritative room state.
     player.ready = !!data?.ready;
     updateGameRoom(room);
 
-    if (room.players.length === GAME_ROOM_SIZE && room.players.every(p => p.ready)) {
+    const bothReady = room.players.length === GAME_ROOM_SIZE && room.players.every(p => p.ready);
+    if (bothReady) {
       room.started = true;
-      room.score = 0;
-      const start = { code, at: Date.now() + 1000 };
-      io.to(code).emit('game-start', start);
+      room.scores = Object.fromEntries(room.players.map(p => [p.id, 0]));
+      room.round = 0;
+      startNextRound(room);
+      io.to(code).emit('game-start', { code, at: Date.now() + 900 });
     }
+    reply({ ok: true, ready: player.ready, started: room.started });
   });
 
   socket.on('game-action', data => {
     const code = String(data?.code || '');
     const room = gameRooms.get(code);
     if (!room || socket.data.gameRoom !== code || !room.started) return;
-
-    // The first shared action supported by this game is a successful bug hit.
-    if (data?.type !== 'hit') return;
-
-    const x = Number(data.x);
-    const y = Number(data.y);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-
-    room.score += 1;
+    if (room.roles?.[socket.id] !== 'hunter') return;
+    const now = Date.now();
+    if (now - (room.actionAt || 0) < 220) return;
+    const type = data?.type;
+    if (type !== 'hit' && type !== 'miss') return;
+    room.actionAt = now;
+    const hunter = socket.id;
+    const bugPlayer = room.players.find(p => room.roles[p.id] === 'bug');
+    if (!bugPlayer) return;
+    if (type === 'miss') {
+      room.scores[bugPlayer.id] = (room.scores[bugPlayer.id] || 0) + 1;
+      io.to(code).emit('game-action', {
+        code, type: 'miss', by: hunter, scores: room.scores,
+        round: room.round, at: now
+      });
+      return;
+    }
+    room.scores[hunter] = (room.scores[hunter] || 0) + 1;
+    room.scores[bugPlayer.id] = Math.max(0, (room.scores[bugPlayer.id] || 0) - 1);
     io.to(code).emit('game-action', {
-      type: 'hit',
-      by: socket.id,
-      x: Math.max(0, Math.min(1, x)),
-      y: Math.max(0, Math.min(1, y)),
-      score: room.score,
-      at: Date.now()
+      code, type: 'hit', by: hunter, scores: room.scores,
+      round: room.round, at: now
     });
+    setTimeout(() => {
+      const current = gameRooms.get(code);
+      if (current && current.started && current.players.length === GAME_ROOM_SIZE) startNextRound(current);
+    }, 1400);
   });
 
   socket.on('leave-room', () => leaveGameRoom(socket));
