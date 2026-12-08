@@ -96,8 +96,7 @@ function publicGameRoom(room) {
     })),
     maxPlayers: GAME_ROOM_SIZE,
     started: room.started,
-    score: room.score || 0,
-    lives: room.lives ?? 3
+    score: room.score
   };
 }
 
@@ -126,83 +125,24 @@ function leaveGameRoom(socket) {
 
   room.started = false;
   room.score = 0;
-  room.lives = 3;
-  room.bugs = [];
   room.players.forEach(p => { p.ready = false; });
   updateGameRoom(room);
 }
 
-// Shared cooperative game world. Coordinates are normalized (0..1),
-// so phones with different screen sizes see the same bugs and hits.
-function spawnSharedBug(room) {
-  const edge = crypto.randomInt(0, 4);
-  const speed = 0.045 + Math.min(room.round || 1, 10) * 0.002;
-  let x, y, vx, vy;
-  if (edge === 0) { x = 0.02; y = 0.12 + Math.random() * 0.72; vx = speed; vy = (Math.random() - 0.5) * speed; }
-  else if (edge === 1) { x = 0.98; y = 0.12 + Math.random() * 0.72; vx = -speed; vy = (Math.random() - 0.5) * speed; }
-  else if (edge === 2) { x = 0.05 + Math.random() * 0.9; y = 0.10; vx = (Math.random() - 0.5) * speed; vy = speed; }
-  else { x = 0.05 + Math.random() * 0.9; y = 0.88; vx = (Math.random() - 0.5) * speed; vy = -speed; }
-  room.bugs.push({ id: crypto.randomUUID(), x, y, vx, vy, phase: Math.random() * 6, angle: Math.atan2(vy, vx) });
-}
-
-function sharedGameState(room) {
-  return {
-    code: room.code, round: room.round || 1, score: room.score || 0,
-    lives: room.lives ?? 3, started: !!room.started,
-    bugs: (room.bugs || []).map(b => ({ id: b.id, x: b.x, y: b.y, phase: b.phase, angle: b.angle })),
-    players: room.players.map(p => ({ id: p.id, name: p.name }))
-  };
-}
-
-function broadcastGameState(room) {
-  if (room) io.to(room.code).emit('game-state', sharedGameState(room));
-}
 
 function startNextRound(room) {
   if (!room || room.players.length !== GAME_ROOM_SIZE) return;
   room.round = (room.round || 0) + 1;
-  room.actionAt = 0;
-  room.score = room.score || 0;
-  room.lives = room.lives ?? 3;
-  room.bugs = [];
-  for (let i = 0; i < 5; i++) spawnSharedBug(room);
-  io.to(room.code).emit('round-state', { code: room.code, round: room.round, score: room.score, lives: room.lives });
-  broadcastGameState(room);
+  const shuffled = [...room.players].sort(() => Math.random() - 0.5);
+  room.roles = { [shuffled[0].id]: 'bug', [shuffled[1].id]: 'hunter' };
+  room.actionAt = Date.now();
+  io.to(room.code).emit('round-state', {
+    code: room.code,
+    round: room.round,
+    roles: room.roles,
+    scores: room.scores
+  });
 }
-
-// Authoritative movement and spawning at 500 ms intervals.
-setInterval(() => {
-  const now = Date.now();
-  for (const room of gameRooms.values()) {
-    if (!room.started || room.players.length !== GAME_ROOM_SIZE || room.lives <= 0) continue;
-    for (const bug of room.bugs) {
-      bug.x += bug.vx * 0.5;
-      bug.y += bug.vy * 0.5;
-      bug.phase = (bug.phase || 0) + 0.6;
-      if (Math.random() < 0.18) {
-        bug.vx += (Math.random() - 0.5) * 0.012;
-        bug.vy += (Math.random() - 0.5) * 0.012;
-      }
-      const speed = Math.hypot(bug.vx, bug.vy);
-      const max = 0.075;
-      if (speed > max) { bug.vx = bug.vx / speed * max; bug.vy = bug.vy / speed * max; }
-      bug.angle = Math.atan2(bug.vy, bug.vx);
-    }
-    const escaped = room.bugs.filter(b => b.x < -0.035 || b.x > 1.035 || b.y < 0.045 || b.y > 0.955);
-    if (escaped.length) {
-      room.bugs = room.bugs.filter(b => !escaped.includes(b));
-      room.lives = Math.max(0, room.lives - escaped.length);
-      room.score = Math.max(0, room.score - escaped.length * 2);
-      io.to(room.code).emit('game-action', { code: room.code, type: 'escape', score: room.score, lives: room.lives, by: null, at: now });
-      if (room.lives <= 0) {
-        room.started = false;
-        io.to(room.code).emit('game-over', { code: room.code, score: room.score, lives: room.lives });
-      }
-    }
-    if (room.bugs.length < 7 && Math.random() < 0.65) spawnSharedBug(room);
-    broadcastGameState(room);
-  }
-}, 500);
 
 io.on('connection', socket => {
   socket.data.gameRoom = null;
@@ -316,9 +256,8 @@ io.on('connection', socket => {
       hostId: socket.id,
       started: false,
       round: 0,
-      score: 0,
-      lives: 3,
-      bugs: [],
+      scores: {},
+      roles: {},
       actionAt: 0
     };
     gameRooms.set(code, room);
@@ -352,8 +291,6 @@ io.on('connection', socket => {
     });
     room.started = false;
     room.score = 0;
-    room.lives = 3;
-    room.bugs = [];
     socket.data.gameRoom = code;
     socket.join(code);
 
@@ -371,7 +308,11 @@ io.on('connection', socket => {
 
   // Sosk Kosh: both players must be in the room and ready.
   socket.on('set-ready', (data, ack) => {
-    const reply = (payload) => { if (typeof ack === 'function') ack(payload); };
+    const reply = (payload) => {
+      const result = { ...payload, requestId: data?.requestId || null };
+      if (typeof ack === 'function') ack(result);
+      socket.emit('ready-result', result); // fallback confirmation for clients that miss the Socket.IO ack
+    };
     const code = String(data?.code || '');
     const room = gameRooms.get(code);
     if (!room || socket.data.gameRoom !== code) {
@@ -395,12 +336,10 @@ io.on('connection', socket => {
     const bothReady = room.players.length === GAME_ROOM_SIZE && room.players.every(p => p.ready);
     if (bothReady) {
       room.started = true;
-      room.score = 0;
-      room.lives = 3;
+      room.scores = Object.fromEntries(room.players.map(p => [p.id, 0]));
       room.round = 0;
-      room.bugs = [];
       startNextRound(room);
-      io.to(code).emit('game-start', { code, at: Date.now() + 500 });
+      io.to(code).emit('game-start', { code, at: Date.now() + 900 });
     }
     reply({ ok: true, ready: player.ready, started: room.started });
   });
@@ -408,23 +347,34 @@ io.on('connection', socket => {
   socket.on('game-action', data => {
     const code = String(data?.code || '');
     const room = gameRooms.get(code);
-    if (!room || socket.data.gameRoom !== code || !room.started || room.lives <= 0) return;
+    if (!room || socket.data.gameRoom !== code || !room.started) return;
+    if (room.roles?.[socket.id] !== 'hunter') return;
     const now = Date.now();
-    if (now - (room.actionAt || 0) < 110) return;
-    const x = Number(data?.x), y = Number(data?.y);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) return;
+    if (now - (room.actionAt || 0) < 220) return;
+    const type = data?.type;
+    if (type !== 'hit' && type !== 'miss') return;
     room.actionAt = now;
-    const player = room.players.find(p => p.id === socket.id);
-    if (!player) return;
-    const bugIndex = room.bugs.findIndex(b => Math.hypot((b.x - x) * 0.85, b.y - y) < 0.065);
-    const hit = bugIndex >= 0;
-    if (hit) {
-      room.bugs.splice(bugIndex, 1);
-      room.score += 1;
+    const hunter = socket.id;
+    const bugPlayer = room.players.find(p => room.roles[p.id] === 'bug');
+    if (!bugPlayer) return;
+    if (type === 'miss') {
+      room.scores[bugPlayer.id] = (room.scores[bugPlayer.id] || 0) + 1;
+      io.to(code).emit('game-action', {
+        code, type: 'miss', by: hunter, scores: room.scores,
+        round: room.round, at: now
+      });
+      return;
     }
-    const action = { code, type: hit ? 'hit' : 'miss', by: socket.id, name: player.name, x, y, score: room.score, lives: room.lives, at: now };
-    io.to(code).emit('game-action', action);
-    broadcastGameState(room);
+    room.scores[hunter] = (room.scores[hunter] || 0) + 1;
+    room.scores[bugPlayer.id] = Math.max(0, (room.scores[bugPlayer.id] || 0) - 1);
+    io.to(code).emit('game-action', {
+      code, type: 'hit', by: hunter, scores: room.scores,
+      round: room.round, at: now
+    });
+    setTimeout(() => {
+      const current = gameRooms.get(code);
+      if (current && current.started && current.players.length === GAME_ROOM_SIZE) startNextRound(current);
+    }, 1400);
   });
 
   socket.on('leave-room', () => leaveGameRoom(socket));
