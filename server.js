@@ -89,6 +89,7 @@ function publicGameRoom(room) {
   return {
     mode: 'sosk-kosh',
     code: room.code,
+    hostId: room.hostId,
     players: room.players.map(p => ({
       id: p.id,
       name: p.name,
@@ -96,7 +97,7 @@ function publicGameRoom(room) {
     })),
     maxPlayers: GAME_ROOM_SIZE,
     started: room.started,
-    score: room.score
+    score: room.score, lives: room.lives || 3, round: room.round || 1
   };
 }
 
@@ -104,6 +105,19 @@ function updateGameRoom(room) {
   if (!room) return;
   io.to(room.code).emit('room-state', publicGameRoom(room));
 }
+function publicGameState(room) {
+  return {code:room.code,score:room.score,lives:room.lives,round:room.round,
+    bugs:room.bugs.map(b=>({id:b.id,x:b.x,y:b.y,angle:b.angle,phase:b.phase}))};
+}
+function spawnSharedBug(room) {
+  const edge=crypto.randomInt(0,4), pad=.08; let x,y,vx,vy;
+  if(edge===0){x=pad;y=.16+Math.random()*.68;vx=.13+Math.random()*.035;vy=(Math.random()-.5)*.11;}
+  else if(edge===1){x=1-pad;y=.16+Math.random()*.68;vx=-(.13+Math.random()*.035);vy=(Math.random()-.5)*.11;}
+  else if(edge===2){x=.08+Math.random()*.84;y=.16;vx=(Math.random()-.5)*.11;vy=.13+Math.random()*.035;}
+  else{x=.08+Math.random()*.84;y=.86;vx=(Math.random()-.5)*.11;vy=-(.13+Math.random()*.035);}
+  room.bugs.push({id:crypto.randomBytes(5).toString('hex'),x,y,vx,vy,angle:Math.atan2(vy,vx),phase:Math.random()*6});
+}
+function broadcastGameState(room){io.to(room.code).emit('game-state',publicGameState(room));}
 
 function leaveGameRoom(socket) {
   const code = socket.data.gameRoom;
@@ -124,25 +138,12 @@ function leaveGameRoom(socket) {
   }
 
   room.started = false;
-  room.score = 0;
+  room.score = 0; room.lives = 3; room.bugs = [];
   room.players.forEach(p => { p.ready = false; });
   updateGameRoom(room);
 }
 
 
-function startNextRound(room) {
-  if (!room || room.players.length !== GAME_ROOM_SIZE) return;
-  room.round = (room.round || 0) + 1;
-  const shuffled = [...room.players].sort(() => Math.random() - 0.5);
-  room.roles = { [shuffled[0].id]: 'bug', [shuffled[1].id]: 'hunter' };
-  room.actionAt = Date.now();
-  io.to(room.code).emit('round-state', {
-    code: room.code,
-    round: room.round,
-    roles: room.roles,
-    scores: room.scores
-  });
-}
 
 io.on('connection', socket => {
   socket.data.gameRoom = null;
@@ -258,7 +259,7 @@ io.on('connection', socket => {
       round: 0,
       scores: {},
       roles: {},
-      actionAt: 0
+      actionAt: 0, score: 0, lives: 3, bugs: [], lastSpawnAt: 0, round: 0
     };
     gameRooms.set(code, room);
     socket.data.gameRoom = code;
@@ -290,7 +291,7 @@ io.on('connection', socket => {
       ready: false
     });
     room.started = false;
-    room.score = 0;
+    room.score = 0; room.lives = 3; room.bugs = [];
     socket.data.gameRoom = code;
     socket.join(code);
 
@@ -306,21 +307,19 @@ io.on('connection', socket => {
     }
   });
 
-  // Sosk Kosh: both players must be in the room and ready.
-  socket.on('set-ready', (data, ack) => {
+  // Sosk Kosh readiness: server-authoritative, one request -> one response.
+  socket.on('set-ready', (data = {}, ack) => {
+    const code = String(data.code || '');
+    const requestId = String(data.requestId || '');
     const reply = (payload) => {
-      const result = { ...payload, requestId: data?.requestId || null };
+      const result = { ...payload, code, requestId };
       if (typeof ack === 'function') ack(result);
-      socket.emit('ready-result', result); // fallback confirmation for clients that miss the Socket.IO ack
+      socket.emit('ready-result', result);
     };
-    const code = String(data?.code || '');
+
     const room = gameRooms.get(code);
     if (!room || socket.data.gameRoom !== code) {
       reply({ ok: false, error: 'اتاق پیدا نشد؛ دوباره وارد اتاق شو.' });
-      return;
-    }
-    if (room.started) {
-      reply({ ok: false, started: true, error: 'بازی قبلاً شروع شده است.' });
       return;
     }
     const player = room.players.find(p => p.id === socket.id);
@@ -328,53 +327,56 @@ io.on('connection', socket => {
       reply({ ok: false, error: 'بازیکن در این اتاق ثبت نشده؛ دوباره وارد شو.' });
       return;
     }
+    if (room.started) {
+      reply({ ok: false, started: true, error: 'بازی قبلاً شروع شده است.' });
+      return;
+    }
 
-    // Confirm readiness only after the server has updated the authoritative room state.
-    player.ready = !!data?.ready;
-    updateGameRoom(room);
+    // Accept only an explicit boolean; never toggle on the server.
+    if (typeof data.ready !== 'boolean') {
+      reply({ ok: false, error: 'وضعیت آمادگی نامعتبر است.' });
+      return;
+    }
+    player.ready = data.ready;
 
-    const bothReady = room.players.length === GAME_ROOM_SIZE && room.players.every(p => p.ready);
+    const bothReady = room.players.length === GAME_ROOM_SIZE &&
+      room.players.every(p => p.ready === true);
+
     if (bothReady) {
       room.started = true;
-      room.scores = Object.fromEntries(room.players.map(p => [p.id, 0]));
-      room.round = 0;
-      startNextRound(room);
-      io.to(code).emit('game-start', { code, at: Date.now() + 900 });
+      room.score = 0;
+      room.lives = 3;
+      room.round = (room.round || 0) + 1;
+      room.bugs = [];
+      for (let i = 0; i < 5; i++) spawnSharedBug(room);
+      room.lastSpawnAt = Date.now();
+      room.lastTickAt = Date.now();
+      io.to(code).emit('game-start', { code, at: Date.now() + 450 });
+      io.to(code).emit('round-state', {
+        code, round: room.round, score: room.score, lives: room.lives
+      });
+      broadcastGameState(room);
     }
-    reply({ ok: true, ready: player.ready, started: room.started });
+
+    updateGameRoom(room);
+    reply({ ok: true, ready: player.ready, started: room.started,
+      playersReady: room.players.filter(p => p.ready).length,
+      playersTotal: room.players.length });
   });
 
   socket.on('game-action', data => {
-    const code = String(data?.code || '');
-    const room = gameRooms.get(code);
-    if (!room || socket.data.gameRoom !== code || !room.started) return;
-    if (room.roles?.[socket.id] !== 'hunter') return;
-    const now = Date.now();
-    if (now - (room.actionAt || 0) < 220) return;
-    const type = data?.type;
-    if (type !== 'hit' && type !== 'miss') return;
-    room.actionAt = now;
-    const hunter = socket.id;
-    const bugPlayer = room.players.find(p => room.roles[p.id] === 'bug');
-    if (!bugPlayer) return;
-    if (type === 'miss') {
-      room.scores[bugPlayer.id] = (room.scores[bugPlayer.id] || 0) + 1;
-      io.to(code).emit('game-action', {
-        code, type: 'miss', by: hunter, scores: room.scores,
-        round: room.round, at: now
-      });
-      return;
-    }
-    room.scores[hunter] = (room.scores[hunter] || 0) + 1;
-    room.scores[bugPlayer.id] = Math.max(0, (room.scores[bugPlayer.id] || 0) - 1);
-    io.to(code).emit('game-action', {
-      code, type: 'hit', by: hunter, scores: room.scores,
-      round: room.round, at: now
-    });
-    setTimeout(() => {
-      const current = gameRooms.get(code);
-      if (current && current.started && current.players.length === GAME_ROOM_SIZE) startNextRound(current);
-    }, 1400);
+    const code=String(data?.code||'');
+    const room=gameRooms.get(code);
+    if(!room || socket.data.gameRoom!==code || !room.started || data?.type!=='tap') return;
+    const x=Number(data.x), y=Number(data.y);
+    if(!Number.isFinite(x)||!Number.isFinite(y)) return;
+    const nx=Math.max(0,Math.min(1,x)), ny=Math.max(0,Math.min(1,y));
+    let idx=-1;
+    for(let i=0;i<room.bugs.length;i++) if(Math.hypot(room.bugs[i].x-nx,room.bugs[i].y-ny)<.06){idx=i;break;}
+    let type='miss';
+    if(idx>=0){room.bugs.splice(idx,1);room.score+=1;type='hit';}
+    io.to(code).emit('game-action',{code,type,by:socket.id,x:nx,y:ny,score:room.score,lives:room.lives,at:Date.now()});
+    broadcastGameState(room);
   });
 
   socket.on('leave-room', () => leaveGameRoom(socket));
@@ -384,6 +386,21 @@ io.on('connection', socket => {
     leaveGameRoom(socket);
   });
 });
+
+// Authoritative shared bug simulation; both clients receive the same state.
+setInterval(()=>{
+  const now=Date.now();
+  for(const room of gameRooms.values()){
+    if(!room.started) continue;
+    const dt=Math.min(.15,Math.max(.02,(now-(room.lastTickAt||now))/1000)); room.lastTickAt=now;
+    for(const b of room.bugs){b.x+=b.vx*dt;b.y+=b.vy*dt;b.phase+=dt*5;b.angle=Math.atan2(b.vy,b.vx);}
+    const escaped=room.bugs.filter(b=>b.x<-.025||b.x>1.025||b.y<.10||b.y>.92);
+    if(escaped.length){room.bugs=room.bugs.filter(b=>!escaped.includes(b));room.lives=Math.max(0,room.lives-escaped.length);io.to(room.code).emit('game-action',{code:room.code,type:'escape',score:room.score,lives:room.lives,at:now});}
+    if(now-(room.lastSpawnAt||0)>1050&&room.bugs.length<8&&room.lives>0){spawnSharedBug(room);room.lastSpawnAt=now;}
+    if(room.lives<=0){room.started=false;io.to(room.code).emit('game-over',{code:room.code,score:room.score,lives:room.lives});}
+    broadcastGameState(room);
+  }
+},100);
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log('Jeet Shahr + Sosk Kosh server running on ' + PORT);
